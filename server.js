@@ -1,5 +1,5 @@
 const http=require("http"),fs=require("fs"),path=require("path"),crypto=require("crypto");
-const PORT=process.env.PORT||3000,USER=process.env.ADMIN_USER||"admin",PASS=process.env.ADMIN_PASSWORD||"ZHArau@1234",DATA=path.join(__dirname,"data.json"),PUB=path.join(__dirname,"public");
+const PORT=process.env.PORT||3000,USER=process.env.ADMIN_USER||"admin",PASS=process.env.ADMIN_PASSWORD,DATA=path.join(__dirname,"data.json"),PUB=path.join(__dirname,"public");
 function db(){try{return JSON.parse(fs.readFileSync(DATA,"utf8"))}catch{return {orders:[],sessions:[]}}}function save(d){fs.writeFileSync(DATA,JSON.stringify(d,null,2))}
 function out(res,s,x,t="application/json; charset=utf-8"){res.writeHead(s,{"Content-Type":t,"X-Content-Type-Options":"nosniff","Cache-Control":"no-store"});res.end(t.startsWith("application/json")?JSON.stringify(x):x)}
 function read(req){return new Promise((a,b)=>{let s="";req.on("data",c=>{s+=c;if(s.length>1000000){b(Error("Too large"));req.destroy()}});req.on("end",()=>{try{a(JSON.parse(s||"{}"))}catch{b(Error("Invalid JSON"))}});req.on("error",b)})}
