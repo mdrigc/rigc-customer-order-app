@@ -1,17 +1,30 @@
-
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const nodemailer = require("nodemailer");
+const { Pool } = require("pg");
 
 const PORT = process.env.PORT || 3000;
 const USER = process.env.ADMIN_USER || "admin";
 const PASS = process.env.ADMIN_PASSWORD;
 const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY;
 const SITE_URL = "https://rigc-customer-order-app.onrender.com";
-const DATA = path.join(__dirname, "data.json");
 const PUB = path.join(__dirname, "public");
+
+if (!process.env.DATABASE_URL) {
+  throw new Error("DATABASE_URL is not configured.");
+}
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
+});
+
+pool.on("error", error => {
+  console.error("Unexpected PostgreSQL pool error:", error.message);
+});
+
 const transporter = nodemailer.createTransport({
   service: "gmail",
   auth: {
@@ -20,17 +33,21 @@ const transporter = nodemailer.createTransport({
   }
 });
 
-function db() {
-  try {
-    const d = JSON.parse(fs.readFileSync(DATA, "utf8"));
-    return { orders: d.orders || [], sessions: d.sessions || [] };
-  } catch {
-    return { orders: [], sessions: [] };
-  }
-}
-
-function save(d) {
-  fs.writeFileSync(DATA, JSON.stringify(d, null, 2));
+async function initDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS rigc_orders (
+      id TEXT PRIMARY KEY,
+      order_data JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS rigc_sessions (
+      token TEXT PRIMARY KEY,
+      expires BIGINT NOT NULL
+    )
+  `);
+  console.log("Neon PostgreSQL tables are ready.");
 }
 
 function out(res, status, data, type = "application/json; charset=utf-8") {
@@ -71,16 +88,56 @@ function token(req) {
     ?.split("=")[1];
 }
 
-function auth(req) {
+async function auth(req) {
   const t = token(req);
-  return !!t && db().sessions.some(
-    s => s.token === t && s.expires > Date.now()
+  if (!t) return false;
+  const result = await pool.query(
+    "SELECT token FROM rigc_sessions WHERE token = $1 AND expires > $2",
+    [t, Date.now()]
   );
+  return result.rowCount > 0;
+}
+
+async function getOrderById(id) {
+  const result = await pool.query(
+    "SELECT order_data FROM rigc_orders WHERE id = $1",
+    [id]
+  );
+  return result.rows[0]?.order_data || null;
+}
+
+async function getOrderByPaymentReference(reference) {
+  const result = await pool.query(
+    "SELECT order_data FROM rigc_orders WHERE order_data->>'paymentReference' = $1",
+    [reference]
+  );
+  return result.rows[0]?.order_data || null;
+}
+
+async function insertOrder(order) {
+  await pool.query(
+    "INSERT INTO rigc_orders (id, order_data) VALUES ($1, $2::jsonb)",
+    [order.id, JSON.stringify(order)]
+  );
+}
+
+async function updateOrder(order) {
+  await pool.query(
+    "UPDATE rigc_orders SET order_data = $2::jsonb WHERE id = $1",
+    [order.id, JSON.stringify(order)]
+  );
+}
+
+async function listOrders() {
+  const result = await pool.query(
+    "SELECT order_data FROM rigc_orders ORDER BY created_at DESC"
+  );
+  return result.rows.map(row => row.order_data);
 }
 
 function nairaToKobo(value) {
   const amount = String(value || "").trim();
-  if (!/^\d+(\.\d{1,2})?$/.test(amount)) return null;
+  if (!/^\\d+(\\.\\d{1,2})?$/.test(amount)) return null;
 
   const parts = amount.split(".");
   const naira = Number(parts[0]);
@@ -115,9 +172,7 @@ async function verifyPayment(reference) {
     "https://api.paystack.co/transaction/verify/" + encodeURIComponent(reference)
   );
 
-  const d = db();
-  const order = d.orders.find(o => o.paymentReference === reference);
-
+  const order = await getOrderByPaymentReference(reference);
   if (!order) throw Error("Payment reference does not match an order.");
 
   const expectedAmount = Number(order.paymentAmountKobo);
@@ -134,7 +189,7 @@ async function verifyPayment(reference) {
 
   order.paymentStatus = "Paid";
   order.paidAt = data.paid_at || new Date().toISOString();
-  save(d);
+  await updateOrder(order);
 
   return order;
 }
@@ -160,7 +215,6 @@ const server = http.createServer(async (req, res) => {
         return out(res, 400, { error: "Field too long" });
       }
 
-      const d = db();
       const order = {
         id: "RIGC-" + crypto.randomBytes(4).toString("hex").toUpperCase(),
         customerName: x.customerName.trim(),
@@ -175,8 +229,7 @@ const server = http.createServer(async (req, res) => {
         createdAt: new Date().toISOString()
       };
 
-      d.orders.unshift(order);
-      save(d);
+      await insertOrder(order);
 
       return out(res, 201, {
         message: "Order received",
@@ -191,8 +244,7 @@ const server = http.createServer(async (req, res) => {
         return out(res, 400, { error: "Enter your order reference and email." });
       }
 
-      const d = db();
-      const order = d.orders.find(o => o.id === x.orderId.trim());
+      const order = await getOrderById(x.orderId.trim());
 
       if (!order || order.email.toLowerCase() !== x.email.trim().toLowerCase()) {
         return out(res, 404, { error: "Order not found. Check your reference and email." });
@@ -228,7 +280,7 @@ const server = http.createServer(async (req, res) => {
 
       order.paymentReference = payment.reference;
       order.paymentAmountKobo = amountKobo;
-      save(d);
+      await updateOrder(order);
 
       return out(res, 200, {
         authorization_url: payment.authorization_url
@@ -263,12 +315,14 @@ const server = http.createServer(async (req, res) => {
         return out(res, 401, { error: "Invalid login" });
       }
 
-      const d = db();
       const t = crypto.randomBytes(32).toString("hex");
+      const expires = Date.now() + 28800000;
 
-      d.sessions = d.sessions.filter(s => s.expires > Date.now());
-      d.sessions.push({ token: t, expires: Date.now() + 28800000 });
-      save(d);
+      await pool.query("DELETE FROM rigc_sessions WHERE expires <= $1", [Date.now()]);
+      await pool.query(
+        "INSERT INTO rigc_sessions (token, expires) VALUES ($1, $2)",
+        [t, expires]
+      );
 
       res.writeHead(200, {
         "Content-Type": "application/json",
@@ -278,11 +332,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && u.pathname === "/api/admin/logout") {
-      const d = db();
       const t = token(req);
-
-      d.sessions = d.sessions.filter(s => s.token !== t);
-      save(d);
+      if (t) await pool.query("DELETE FROM rigc_sessions WHERE token = $1", [t]);
 
       res.writeHead(200, {
         "Set-Cookie": "rigc_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
@@ -291,19 +342,17 @@ const server = http.createServer(async (req, res) => {
       return res.end("{}");
     }
 
-    
     if (u.pathname.startsWith("/api/admin/")) {
-      if (!auth(req)) return out(res, 401, { error: "Please log in" });
+      if (!(await auth(req))) return out(res, 401, { error: "Please log in" });
 
       if (req.method === "GET" && u.pathname === "/api/admin/orders") {
-        return out(res, 200, db().orders);
+        return out(res, 200, await listOrders());
       }
 
       if (req.method === "PATCH" && u.pathname.startsWith("/api/admin/orders/")) {
         const x = await read(req);
         const id = decodeURIComponent(u.pathname.split("/").pop());
-        const d = db();
-        const order = d.orders.find(o => o.id === id);
+        const order = await getOrderById(id);
 
         if (!order) return out(res, 404, { error: "Order not found" });
 
@@ -322,7 +371,7 @@ const server = http.createServer(async (req, res) => {
           order.amount = x.amount.trim();
         }
 
-        save(d);
+        await updateOrder(order);
 
         let emailSent = false;
         const newAmount = String(order.amount || "").trim();
@@ -366,7 +415,6 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-
     const rel = u.pathname === "/" ? "index.html" : decodeURIComponent(u.pathname.slice(1));
     const fp = path.resolve(PUB, rel);
 
@@ -393,6 +441,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log("RIGC Pro running on port " + PORT);
-});
+initDatabase()
+  .then(() => {
+    server.listen(PORT, () => {
+      console.log("RIGC Pro running on port " + PORT);
+    });
+  })
+  .catch(error => {
+    console.error("Database initialization failed:", error);
+    process.exit(1);
+  });
