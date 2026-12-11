@@ -137,8 +137,7 @@ async function listOrders() {
 
 function nairaToKobo(value) {
   const amount = String(value || "").trim();
-  if (!/^\\d+(\\.\\d{1,2})?$/.test(amount)) return null;
-
+  if (!/^\d+(\.\d{1,2})?$/.test(amount)) return null;
   const parts = amount.split(".");
   const naira = Number(parts[0]);
   const kobo = Number((parts[1] || "").padEnd(2, "0"));
