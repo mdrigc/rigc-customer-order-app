@@ -3,6 +3,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const nodemailer = require("nodemailer");
 
 const PORT = process.env.PORT || 3000;
 const USER = process.env.ADMIN_USER || "admin";
@@ -11,6 +12,13 @@ const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY;
 const SITE_URL = "https://rigc-customer-order-app.onrender.com";
 const DATA = path.join(__dirname, "data.json");
 const PUB = path.join(__dirname, "public");
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: {
+    user: process.env.GMAIL_USER,
+    pass: process.env.GMAIL_APP_PASSWORD
+  }
+});
 
 function db() {
   try {
@@ -283,6 +291,7 @@ const server = http.createServer(async (req, res) => {
       return res.end("{}");
     }
 
+    
     if (u.pathname.startsWith("/api/admin/")) {
       if (!auth(req)) return out(res, 401, { error: "Please log in" });
 
@@ -298,6 +307,8 @@ const server = http.createServer(async (req, res) => {
 
         if (!order) return out(res, 404, { error: "Order not found" });
 
+        const previousAmount = String(order.amount || "").trim();
+
         if (["Pending", "Rejected"].includes(x.paymentStatus) &&
             order.paymentStatus !== "Paid") {
           order.paymentStatus = x.paymentStatus;
@@ -312,9 +323,49 @@ const server = http.createServer(async (req, res) => {
         }
 
         save(d);
-        return out(res, 200, { order });
+
+        let emailSent = false;
+        const newAmount = String(order.amount || "").trim();
+
+        if (
+          newAmount &&
+          newAmount !== previousAmount &&
+          order.email &&
+          process.env.GMAIL_USER &&
+          process.env.GMAIL_APP_PASSWORD
+        ) {
+          try {
+            await transporter.sendMail({
+              from: process.env.GMAIL_USER,
+              to: order.email,
+              subject: "Your Quotation from RIGC",
+              text:
+                `Hello ${order.customerName || "Customer"},\n\n` +
+                `Your quotation is ready.\n\n` +
+                `Order Reference: ${order.id}\n` +
+                `Service: ${order.service || "Not specified"}\n` +
+                `Quoted Amount: NGN ${newAmount}\n\n` +
+                `To make payment, please visit:\n${SITE_URL}\n\n` +
+                `Use your order reference and email address to continue with payment.\n\n` +
+                `Thank you for choosing RIGC.`
+            });
+
+            emailSent = true;
+          } catch (error) {
+            console.error("Quotation email failed:", error.message);
+          }
+        }
+
+        return out(res, 200, {
+          order,
+          emailSent,
+          message: emailSent
+            ? "Quotation saved and email sent."
+            : "Quotation saved. Email was not sent."
+        });
       }
     }
+
 
     const rel = u.pathname === "/" ? "index.html" : decodeURIComponent(u.pathname.slice(1));
     const fp = path.resolve(PUB, rel);
