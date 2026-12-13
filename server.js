@@ -135,9 +135,10 @@ async function listOrders() {
   return result.rows.map(row => row.order_data);
 }
 
+
 function nairaToKobo(value) {
-  const amount = String(value || "").trim();
-  if (!/^\\d+(\\.\\d{1,2})?$/.test(amount)) return null;
+  const amount = String(value || "").trim().replace(/,/g, "");
+  if (!/^\d+(\.\d{1,2})?$/.test(amount)) return null;
 
   const parts = amount.split(".");
   const naira = Number(parts[0]);
@@ -146,6 +147,7 @@ function nairaToKobo(value) {
 
   return Number.isSafeInteger(total) && total >= 5000 ? total : null;
 }
+
 
 async function paystackRequest(url, options = {}) {
   if (!PAYSTACK_SECRET) throw Error("Paystack secret key is not configured.");
